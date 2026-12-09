@@ -25,8 +25,9 @@ from sqlalchemy.ext.asyncio import (
 
 from harborbox import scheduler as scheduler_module
 from harborbox.config import Settings
-from harborbox.errors import SandboxUnavailableError
+from harborbox.errors import SandboxMemoryExceededError, SandboxUnavailableError
 from harborbox.models import Base, Sandbox
+from harborbox.runtime_protocol import StartedSandbox, WarmPoolReservation
 
 pytestmark = pytest.mark.anyio
 
@@ -143,3 +144,153 @@ async def test_a_vanished_sandbox_is_not_retried_every_poll(
         row = await session.get(Sandbox, "sbx-gone")
     assert row is not None
     assert row.status not in {"running", "paused_memory"}
+
+
+class OomKilledRuntime(PauseRuntime):
+    """A runtime where some frozen sandboxes' containers were killed for memory.
+
+    Thawing one before the cold pause is what OpenSandbox refuses with
+    `SANDBOX_NOT_PAUSED`; the real runtime's OOM check then raises
+    `SandboxMemoryExceededError` rather than `SandboxUnavailableError`.
+    """
+
+    def __init__(
+        self,
+        *,
+        oom_killed: set[str],
+        broken: set[str] | None = None,
+        warm_pool_cpu: float = 0.0,
+    ) -> None:
+        super().__init__(missing=set())
+        self.oom_killed = oom_killed
+        self.broken = broken or set()
+        self.warm_pool_cpu = warm_pool_cpu
+
+    async def resume(self, sandbox: Sandbox) -> StartedSandbox:
+        if sandbox.id in self.oom_killed:
+            raise SandboxMemoryExceededError(sandbox.memory_mb)
+        return StartedSandbox(id=sandbox.container_id or "", name="n")
+
+    async def pause(self, sandbox: Sandbox, *, memory: bool) -> None:
+        if sandbox.id in self.broken:
+            message = "OpenSandbox control plane returned 500"
+            raise RuntimeError(message)
+        await super().pause(sandbox, memory=memory)
+
+    def warm_pool_reservation(self) -> WarmPoolReservation:
+        return WarmPoolReservation(memory_mb=0, cpu=self.warm_pool_cpu, sandboxes=4)
+
+    async def total_memory_mb(self) -> int:
+        return 64 * 1024
+
+    async def available_memory_mb(self) -> int:
+        return 32 * 1024
+
+
+def _align_clock(sessions: Sessions, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(scheduler_module, "session_factory", sessions)
+    # Same SQLite naive-timestamp alignment as the tests above.
+    monkeypatch.setattr(
+        scheduler_module, "utc_now", lambda: datetime.now(UTC).replace(tzinfo=None)
+    )
+
+
+IDLE_RUNNING = [f"sbx-b-idle-{n}" for n in range(6)]
+# Production's numbers: `HARBORBOX_MAX_PARALLEL_CPU=10`, a 4-CPU warm pool,
+# and six idle 1-CPU sandboxes filling the rest.
+MAX_PARALLEL_CPU = 10.0
+WARM_POOL_CPU = 4.0
+
+
+async def test_an_oom_killed_frozen_sandbox_does_not_hold_cpu_for_the_others(
+    sessions: Sessions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The production incident, end to end.
+
+    One `paused_memory` record whose container had been OOM-killed, six idle
+    `running` sandboxes, and a warm pool holding 4 CPU against
+    `max_parallel_cpu=10`. The memory error escaped the sweep on every pass, so
+    the six were never paused and no new sandbox could start for ~17 hours.
+    """
+    async with sessions() as session:
+        # Named to sort first, so it is planned before the idle ones.
+        session.add(sandbox_row(id="sbx-a-dead", status="paused_memory"))
+        for sandbox_id in IDLE_RUNNING:
+            session.add(sandbox_row(id=sandbox_id))
+        await session.commit()
+    _align_clock(sessions, monkeypatch)
+    runtime = OomKilledRuntime(oom_killed={"sbx-a-dead"}, warm_pool_cpu=WARM_POOL_CPU)
+    scheduler = scheduler_module.Scheduler(
+        Settings(max_parallel_cpu=MAX_PARALLEL_CPU),
+        runtime,  # type: ignore[arg-type]
+    )
+
+    # Full before the sweep: this is the state production sat in.
+    assert (await scheduler.capacity()).reserved_cpu == MAX_PARALLEL_CPU
+
+    await scheduler._cold_pause_idle_sandboxes()
+
+    assert sorted(runtime.paused) == IDLE_RUNNING
+    async with sessions() as session:
+        dead = await session.get(Sandbox, "sbx-a-dead")
+        idle = [await session.get(Sandbox, sandbox_id) for sandbox_id in IDLE_RUNNING]
+    assert dead is not None
+    assert dead.status == "failed"
+    assert {row.status for row in idle if row is not None} == {"paused_cold"}
+    capacity = await scheduler.capacity()
+    assert capacity.reserved_cpu == WARM_POOL_CPU  # only the warm pool is left
+    assert capacity.reserved_cpu + 1.0 <= capacity.max_parallel_cpu
+
+
+async def test_an_oom_killed_frozen_sandbox_is_not_retried_every_poll(
+    sessions: Sessions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The second pass must not meet the dead record again."""
+    async with sessions() as session:
+        session.add(sandbox_row(id="sbx-a-dead", status="paused_memory"))
+        await session.commit()
+    _align_clock(sessions, monkeypatch)
+    runtime = OomKilledRuntime(oom_killed={"sbx-a-dead"})
+    scheduler = scheduler_module.Scheduler(Settings(), runtime)  # type: ignore[arg-type]
+
+    await scheduler._cold_pause_idle_sandboxes()
+    await scheduler._cold_pause_idle_sandboxes()
+
+    async with sessions() as session:
+        row = await session.get(Sandbox, "sbx-a-dead")
+    assert row is not None
+    assert row.status == "failed"
+
+
+async def test_an_unexpected_pause_error_still_lets_the_others_be_paused(
+    sessions: Sessions,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Any error is handled per sandbox: logged with its id, then re-raised.
+
+    An error that is not proof the container is gone leaves the row alone for
+    the next pass, but must not stop this pass reaching the others. Re-raising
+    at the end keeps `_run_reaper_stage`'s failure log and backoff.
+    """
+    async with sessions() as session:
+        session.add(sandbox_row(id="sbx-a-broken"))
+        for sandbox_id in IDLE_RUNNING:
+            session.add(sandbox_row(id=sandbox_id))
+        await session.commit()
+    _align_clock(sessions, monkeypatch)
+    runtime = OomKilledRuntime(oom_killed=set(), broken={"sbx-a-broken"})
+    scheduler = scheduler_module.Scheduler(Settings(), runtime)  # type: ignore[arg-type]
+
+    with pytest.raises(RuntimeError, match="control plane returned 500"):
+        await scheduler._cold_pause_idle_sandboxes()
+
+    assert sorted(runtime.paused) == IDLE_RUNNING
+    failures = [
+        r for r in caplog.records if r.getMessage() == "could not pause idle sandbox"
+    ]
+    assert [getattr(r, "sandbox_id", None) for r in failures] == ["sbx-a-broken"]
+    async with sessions() as session:
+        broken = await session.get(Sandbox, "sbx-a-broken")
+    assert broken is not None
+    assert broken.status == "running"  # claim released, retried next pass

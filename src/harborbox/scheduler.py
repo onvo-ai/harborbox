@@ -1291,10 +1291,33 @@ class Scheduler:
             ),
         )
 
-        for sandbox_id in plan.freeze:
-            await self._suspend_or_forget(by_id[sandbox_id], memory=True)
-        for sandbox_id in plan.cool:
-            await self._suspend_or_forget(by_id[sandbox_id], memory=False)
+        # One sandbox whose pause fails does not stop the rest, the same rule
+        # `_terminate_expired_sandboxes` follows. Before this, one record whose
+        # container had died raised out of the loop on every pass, so six idle
+        # `running` sandboxes behind it were never paused and held all of
+        # `max_parallel_cpu` for about 17 hours. The first error is re-raised
+        # after the loop so `_run_reaper_stage` still logs it and backs off.
+        first_error: Exception | None = None
+        steps = [(sandbox_id, True) for sandbox_id in plan.freeze] + [
+            (sandbox_id, False) for sandbox_id in plan.cool
+        ]
+        for sandbox_id, memory in steps:
+            sandbox = by_id[sandbox_id]
+            try:
+                await self._suspend_or_forget(sandbox, memory=memory)
+            except Exception as exc:
+                logger.exception(
+                    "could not pause idle sandbox",
+                    extra={
+                        "sandbox_id": sandbox.id,
+                        "status": sandbox.status,
+                        "memory": memory,
+                        "reason": str(exc),
+                    },
+                )
+                first_error = first_error or exc
+        if first_error is not None:
+            raise first_error
 
     async def _suspend_or_forget(self, sandbox: Sandbox, *, memory: bool) -> None:
         """Suspend one sandbox, treating one that has vanished as already done.
@@ -1316,13 +1339,25 @@ class Scheduler:
         the planner selects on. `failed` rather than a new state because the
         reaper already prunes failed rows on its own retention, so this cleans
         up after itself.
+
+        A container the kernel killed for memory is gone in the same way. The
+        runtime reports that as `SandboxMemoryExceededError`, not as
+        unavailable: in production a frozen sandbox was OOM-killed (exit 137),
+        thawing it before the cold pause got `SANDBOX_NOT_PAUSED`, and the
+        runtime's OOM check turned that into a memory error. Only the
+        unavailable case was caught, so the row stayed `paused_memory` and
+        failed again on every pass.
         """
         try:
             await self.suspend(sandbox, memory=memory)
-        except SandboxUnavailableError as exc:
-            logger.info(
-                "idle sandbox vanished before it could be paused",
-                extra={"sandbox_id": sandbox.id, "reason": str(exc)},
+        except (SandboxUnavailableError, SandboxMemoryExceededError) as exc:
+            logger.warning(
+                "idle sandbox is gone; marking it failed",
+                extra={
+                    "sandbox_id": sandbox.id,
+                    "status": sandbox.status,
+                    "reason": f"{type(exc).__name__}: {exc}",
+                },
             )
             async with session_factory() as session:
                 current = await session.get(Sandbox, sandbox.id)
