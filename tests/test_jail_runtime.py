@@ -308,7 +308,10 @@ class TestLifecycle:
         root.mkdir()
         (root / "cgroup.controllers").write_text("cpu memory pids")
         settings = jail_settings(tmp_path, jail_cgroup_root=str(root), jail_allow_unlimited=False)
-        runtime = JailRuntime(settings, registry_transport=registry_for(settings).transport())
+        # A stand-in mount: this test is about the cgroup, and may run without root.
+        runtime = JailRuntime(
+            settings, registry_transport=registry_for(settings).transport(), mounter=CopyMounter()
+        )
         await runtime.start()
         sandbox = await started(runtime, memory_mb=300, cpu=0.5, pids_limit=99)
 
