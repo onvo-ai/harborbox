@@ -33,10 +33,10 @@ an idle sandbox costs nothing.
 | Idle | Memory held until a pause; pause takes a snapshot | Disk only; a cold pause unmounts the system, the next command mounts it again |
 | Kill | Container and snapshot deleted | System unmounted, then folders deleted |
 | Limits | Docker memory, CPU, pids | cgroup v2 `memory.max` (no swap), `cpu.max`, `pids.max` per sandbox |
-| Network | Docker bridge (outbound open) | None: the jail has only loopback |
+| Network | Docker bridge (outbound open) | Its own loopback; the only way out is an HTTP proxy with an allow list |
 
-Each jail gets fresh user, mount, PID, IPC, UTS and cgroup namespaces and no
-network namespace of the host's. Inside, it is root (uid/gid 0) of its own
+Each jail gets fresh user, mount, PID, IPC, UTS and cgroup namespaces, and
+the sandbox's own network namespace (see "The network"), never the host's. Inside, it is root (uid/gid 0) of its own
 user namespace, which is what lets `apt-get` and `dpkg` work, but with every
 capability dropped (`--cap-drop ALL`). Outside, it is one unprivileged host
 account, `HARBORBOX_JAIL_HOST_UID`/`_GID` (100000 by default), that owns
@@ -78,8 +78,8 @@ Unpacking adds `/etc/apt/apt.conf.d/99harborbox-sandbox` with
 `APT::Sandbox::User "root";`: apt drops to `_apt` to download, and the jail
 maps no such user. A harmless warning remains on every install,
 `chown to root:adm of file /var/log/apt/term.log failed`, because the `adm`
-group is not mapped either. apt also needs the network, which jails do not
-have yet (see "Not done yet").
+group is not mapped either. apt reaches its mirrors through the egress proxy
+(see "The network"); Debian's and Ubuntu's are on the default allow list.
 
 Checked by hand on Ubuntu 24.04's image: `apt-get update`, then
 `apt-get install jq ripgrep python3-minimal curl`, all as fake root with no
@@ -113,6 +113,52 @@ The image is paid once per host. Measured on Ubuntu 24.04: the image is about
 and python3-minimal was 111 MB, most of it apt's package lists. Running
 `apt-get clean` and removing `/var/lib/apt/lists/*` after installing should bring
 that down to roughly the size of what was installed. Quotas are not done yet.
+
+## The network
+
+Each sandbox has one network namespace for its whole life, kept at
+`<sandbox>/netns` by a bind mount, so every command in a sandbox shares one
+loopback (as processes in one container do) and no two sandboxes share
+anything. It holds `lo` and nothing else: no interface, no route, no DNS.
+
+On its `127.0.0.1:3128` listens a socket that Harborbox opened inside it, and
+behind that socket, in Harborbox's own process and network, is the egress
+proxy. Commands get `HTTP_PROXY`/`HTTPS_PROXY` (and the lower-case forms)
+pointing at it, and `NO_PROXY` for loopback; apt, npm, pip, uv, curl and
+Python's urllib honour them. A tool that ignores them has no network at all.
+
+The proxy carries `CONNECT host:port` (HTTPS, end to end: it never sees the
+content) and plain `http://` requests (apt's default mirrors), and only when:
+
+- the host is on the sandbox's allow list: an exact name, or `*.example.com`
+  for names under it (not `example.com` itself);
+- the port is 80 or 443;
+- every address the name resolves to is public. Private, loopback,
+  link-local (cloud metadata at 169.254.169.254), carrier-grade NAT,
+  multicast and reserved ranges are refused, including IPv4 addresses inside
+  IPv6. The proxy dials the address it checked, so the name cannot be
+  re-pointed between the check and the connection.
+
+Anything else gets a `403`/`400`/`502` whose body starts with
+`harborbox egress:` and says why, so an agent can read it.
+
+A sandbox's allow list is the package mirrors (`DEFAULT_ALLOW` in
+`harborbox/jail/egress.py`: Debian, Ubuntu, npm, PyPI), plus
+`HARBORBOX_JAIL_EGRESS_ALLOW` for the whole deployment, plus the sandbox's own
+`egressAllow` metadata (comma-separated, set when it is created) for what a
+workspace's toolkits call. Invalid patterns are dropped.
+
+The namespace is made without `ip` or any other tool: a thread of its own
+calls `unshare(CLONE_NEWNET)`, brings `lo` up, opens the listener and
+bind-mounts its namespace onto the file. After a Harborbox restart, the next
+command enters the kept namespace and opens a new listener there; after a
+reboot, a new one is made. Commands join it with `nsenter --net=` before
+switching to the host account, and bubblewrap keeps it (`--share-net`).
+A cold pause closes the proxy and keeps the namespace; kill removes both.
+
+This needs root, as the system mounts do. With
+`HARBORBOX_JAIL_EGRESS_ENABLED=false`, or without root, a jail gets
+bubblewrap's own empty namespace and no network at all.
 
 ## Files
 
@@ -154,7 +200,11 @@ after the host is the one the builder pushed; only the address differs.
 | `HARBORBOX_JAIL_REGISTRY_ENDPOINT` | the pull endpoint | How this process reaches the registry |
 | `HARBORBOX_JAIL_HOST_UID`, `_GID` | `100000` | The unprivileged host account every jail runs as; never 0. Pick one no other service uses |
 | `HARBORBOX_JAIL_SETPRIV_PATH` | `setpriv` | util-linux `setpriv`, used to switch to that account |
-| `HARBORBOX_JAIL_MOUNT_PATH`, `_UMOUNT_PATH` | `mount`, `umount` | Used to mount and unmount each sandbox's system |
+| `HARBORBOX_JAIL_MOUNT_PATH`, `_UMOUNT_PATH` | `mount`, `umount` | Used to mount and unmount each sandbox's system and network namespace |
+| `HARBORBOX_JAIL_NSENTER_PATH` | `nsenter` | util-linux `nsenter`, used to put each command in its sandbox's network |
+| `HARBORBOX_JAIL_EGRESS_ENABLED` | `true` | The egress proxy; off, jails have no network |
+| `HARBORBOX_JAIL_EGRESS_ALLOW` | empty | Hosts every sandbox may reach on top of the package mirrors, comma-separated; `*.example.com` covers names under it |
+| `HARBORBOX_JAIL_EGRESS_PORT` | `3128` | Where the proxy listens on each sandbox's own loopback |
 
 `HARBORBOX_REGISTRY_USERNAME`, `_PASSWORD`, `_INSECURE` and `_TIMEOUT_SECONDS`
 apply as they do to the builder.
@@ -195,14 +245,20 @@ Not yet deployed anywhere. Before it serves traffic, check on the server:
    template, run `node -e 1` and a stdio MCP through `/processes`, install a
    package with apt, restart Harborbox and check it is still there, and time
    a cold and a warm start.
+7. **Egress.** Harborbox resolves and dials for the jails, so the host needs
+   DNS and outbound 80/443 to the mirrors. In a sandbox, `apt-get update`
+   should work and `curl https://example.com` should get
+   `403 harborbox egress: example.com is not on this sandbox's allow list`.
+   Not yet checked against the real mirrors: the machine it was built on has
+   no direct outbound connections.
 
 ## Not done yet
 
-- **Network.** Jails have none. Toolspoke tools that call out (a CLI that
-  talks to an API, an MCP that fetches) and `apt-get install` will fail until
-  an egress path exists: a per-sandbox network namespace whose only route is
-  a proxy that enforces an allow list (package mirrors and the APIs a
-  workspace's toolkits need) and refuses private ranges.
+- **Egress limits and logs.** The proxy has no bandwidth or connection
+  ceiling per sandbox, and refusals go to Harborbox's log only. Toolspoke has
+  to set `egressAllow` for the APIs a workspace's toolkits call; nothing
+  sets it yet. Tools that ignore proxy settings (raw sockets, some Go
+  binaries without `HTTPS_PROXY` support) get no network.
 - **Disk quotas.** A sandbox's upper layer and folders can grow until the disk
   is full. Per-sandbox quotas need XFS project quotas (the state root on XFS)
   or a periodic size check.

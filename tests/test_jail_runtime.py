@@ -16,9 +16,11 @@ template build.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import json
 import os
+import shutil
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,10 +31,12 @@ from jail_support import (
     CopyMounter,
     FakeRegistry,
     Member,
+    Upstream,
     bwrap_works,
     host_backed_layer,
     host_usr,
     layer,
+    local_policy,
     open_to_the_jail_account,
     overlay_mounts_work,
 )
@@ -46,6 +50,7 @@ from harborbox.errors import (
 )
 from harborbox.jail.bwrap import JailSpec
 from harborbox.jail.cgroup import SandboxCgroup
+from harborbox.jail.netns import NamespaceNetworks
 from harborbox.jail.runtime import TIMEOUT_EXIT_CODE, JailRuntime
 from harborbox.models import Sandbox
 from harborbox.runtime_protocol import WarmPoolReservation
@@ -111,22 +116,28 @@ def real_overlay(tmp_path_factory: pytest.TempPathFactory) -> bool:
     return overlay_mounts_work(tmp_path_factory.mktemp("overlay-check"))
 
 
-@pytest.fixture
-async def runtime(
+@contextlib.asynccontextmanager
+async def jail_runtime(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    real_overlay: bool,  # noqa: FBT001 - a fixture
+    *,
+    real_overlay: bool,
+    settings: Settings | None = None,
+    leave_mounted: bool = False,
+    **parts: Any,  # noqa: ANN401 - JailRuntime's own keywords
 ) -> AsyncIterator[JailRuntime]:
     monkeypatch.setattr(
         runtime_module, "JailSpec", functools.partial(JailSpec, extra_ro_binds=host_usr())
     )
-    settings = jail_settings(tmp_path)
+    settings = settings or jail_settings(tmp_path)
     if os.geteuid() == 0:
         # As root, jails run as the unprivileged account.
         open_to_the_jail_account(tmp_path)
-    mounter = None if real_overlay else CopyMounter()
     jail = JailRuntime(
-        settings, registry_transport=registry_for(settings).transport(), mounter=mounter
+        settings,
+        registry_transport=registry_for(settings).transport(),
+        mounter=None if real_overlay else CopyMounter(),
+        **parts,
     )
     await jail.start()
     try:
@@ -134,9 +145,24 @@ async def runtime(
     finally:
         await jail.close()
         # Sandboxes outlive a Harborbox restart, so close leaves their
-        # systems mounted; the tests do not leave them behind.
-        for root in (tmp_path / "state" / "sandboxes").glob("*/root"):
+        # systems and networks mounted; the tests do not leave them behind.
+        sandboxes = Path(settings.jail_state_root) / "sandboxes"
+        if leave_mounted:
+            sandboxes = sandboxes / "none"
+        for root in sandboxes.glob("*/root"):
             jail._mounter.unmount(root)
+        for netns in sandboxes.glob("*/netns"):
+            NamespaceNetworks().remove(netns)
+
+
+@pytest.fixture
+async def runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    real_overlay: bool,  # noqa: FBT001 - a fixture
+) -> AsyncIterator[JailRuntime]:
+    async with jail_runtime(tmp_path, monkeypatch, real_overlay=real_overlay) as jail:
+        yield jail
 
 
 async def started(runtime: JailRuntime, **overrides: Any) -> Sandbox:  # noqa: ANN401
@@ -583,3 +609,129 @@ class TestExecution:
 
         with pytest.raises(SandboxMemoryExceededError):
             await runtime.execute_command(sandbox, command("true"))
+
+
+# -- the network ----------------------------------------------------------------
+
+needs_root = pytest.mark.skipif(os.geteuid() != 0, reason="sandbox networks need root")
+
+# What a sandbox's command does to reach the outside: Python's urllib, which
+# honours the proxy settings as apt, npm and pip do.
+FETCH = """
+import sys, urllib.request, urllib.error
+try:
+    print(urllib.request.urlopen(sys.argv[1], timeout=10).read().decode())
+except urllib.error.HTTPError as e:
+    print(e.code, e.read().decode().strip())
+"""
+
+DIRECT = """
+import socket, sys
+try:
+    socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5)
+    print("connected")
+except OSError as e:
+    print(type(e).__name__)
+"""
+
+
+# The host's own interpreter, seen through its /usr; a link elsewhere (such
+# as /etc/alternatives) would not resolve inside the jail.
+HOST_PYTHON = os.path.realpath(shutil.which("python3") or "/usr/bin/python3")
+needs_python = pytest.mark.skipif(
+    not HOST_PYTHON.startswith("/usr/"), reason="the host's python3 is not under /usr"
+)
+
+
+def python(script: str, *args: str) -> RuntimeCommandRequest:
+    quoted = " ".join(f"'{arg}'" for arg in args)
+    return command(f"{HOST_PYTHON} -I -c '{script.replace(chr(39), chr(34))}' {quoted}")
+
+
+class TestNetwork:
+    @needs_bwrap
+    async def test_without_egress_a_jail_has_no_network(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        real_overlay: bool,  # noqa: FBT001 - a fixture
+    ) -> None:
+        settings = jail_settings(tmp_path, jail_egress_enabled=False)
+        async with jail_runtime(
+            tmp_path, monkeypatch, real_overlay=real_overlay, settings=settings
+        ) as jail:
+            sandbox = await started(jail)
+            result = await jail.execute_command(sandbox, command('echo "${HTTP_PROXY:-none}"'))
+            assert result.logs.stdout == ["none"]
+            assert not (tmp_path / "state" / "sandboxes" / sandbox.id / "netns").exists()
+
+    @needs_root
+    @needs_bwrap
+    @needs_python
+    async def test_the_allow_list_is_the_only_way_out(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        real_overlay: bool,  # noqa: FBT001 - a fixture
+    ) -> None:
+        upstream = Upstream()
+        upstream.server = await asyncio.start_server(upstream.handle, "127.0.0.1", 0)
+        port = upstream.port
+        policy = local_policy(port, resolve=_answer)
+        settings = jail_settings(tmp_path, jail_egress_allow="allowed.test")
+        try:
+            async with jail_runtime(
+                tmp_path,
+                monkeypatch,
+                real_overlay=real_overlay,
+                settings=settings,
+                egress_policy=policy,
+                leave_mounted=True,
+            ) as jail:
+                metadata = {"template": "base", "egressAllow": "extra.test, not a host"}
+                sandbox = await started(jail, metadata_=metadata)
+                netns = tmp_path / "state" / "sandboxes" / sandbox.id / "netns"
+                assert os.path.ismount(netns)
+
+                async def fetch(host: str) -> list[str]:
+                    url = f"http://{host}:{port}/x"
+                    return (await jail.execute_command(sandbox, python(FETCH, url))).logs.stdout
+
+                assert await fetch("allowed.test") == ["hello from upstream"]
+                assert await fetch("extra.test") == ["hello from upstream"]
+                refused = await fetch("elsewhere.test")
+                assert refused[0].startswith("403 harborbox egress: elsewhere.test is not")
+                # The host's own loopback is not the jail's.
+                direct = await jail.execute_command(sandbox, python(DIRECT, str(port)))
+                assert direct.logs.stdout == ["ConnectionRefusedError"]
+
+                # A cold pause closes the proxy; the next start opens it again
+                # on the same namespace.
+                await jail.pause(sandbox, memory=False)
+                await jail.resume(sandbox)
+                assert await fetch("allowed.test") == ["hello from upstream"]
+
+            # As after a restart: a new runtime serves the kept namespace.
+            async with jail_runtime(
+                tmp_path,
+                monkeypatch,
+                real_overlay=real_overlay,
+                settings=settings,
+                egress_policy=policy,
+            ) as jail:
+                assert await fetch_again(jail, sandbox, port) == ["hello from upstream"]
+                await jail.kill(sandbox)
+                assert not netns.exists()
+        finally:
+            upstream.server.close()
+
+
+async def _answer(host: str, _port: int) -> list[str]:
+    if host.endswith(".test"):
+        return ["127.0.0.1"]
+    raise OSError(host)
+
+
+async def fetch_again(jail: JailRuntime, sandbox: Sandbox, port: int) -> list[str]:
+    url = f"http://allowed.test:{port}/x"
+    return (await jail.execute_command(sandbox, python(FETCH, url))).logs.stdout

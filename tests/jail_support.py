@@ -8,14 +8,20 @@ import io
 import json
 import os
 import shutil
+import socket
 import subprocess
 import tarfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
+if TYPE_CHECKING:
+    import asyncio
+    from collections.abc import Awaitable, Callable
+
+from harborbox.jail.egress import EgressPolicy
 from harborbox.jail.rootfs import give_tree
 
 OCI_INDEX = "application/vnd.oci.image.index.v1+json"
@@ -261,3 +267,57 @@ def open_to_the_jail_account(path: Path) -> None:
         if folder == Path("/"):
             break
         folder.chmod(folder.stat().st_mode | 0o011)
+
+
+# -- egress -------------------------------------------------------------------
+
+
+class Upstream:
+    """A tiny server that records what it was sent and answers in kind."""
+
+    def __init__(self) -> None:
+        self.received: list[bytes] = []
+        self.server: asyncio.Server | None = None
+
+    @property
+    def port(self) -> int:
+        assert self.server is not None
+        return int(self.server.sockets[0].getsockname()[1])
+
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        head = await reader.readuntil(b"\r\n\r\n")
+        self.received.append(head)
+        if head.startswith(b"PING"):
+            # A tunnelled protocol: answer each line until the client goes.
+            writer.write(b"PONG\n")
+            while line := await reader.readline():
+                writer.write(line.upper())
+                await writer.drain()
+        else:
+            body = b"hello from upstream"
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
+                % (len(body), body)
+            )
+            await writer.drain()
+        writer.close()
+
+
+def names(table: dict[str, list[str]]) -> Callable[[str, int], Awaitable[list[str]]]:
+    async def resolve(host: str, port: int) -> list[str]:  # noqa: ARG001 - as the real one
+        if host not in table:
+            raise socket.gaierror(socket.EAI_NONAME, "unknown")
+        return table[host]
+
+    return resolve
+
+
+def local_policy(port: int, **changes: object) -> EgressPolicy:
+    values: dict[str, object] = {
+        "ports": frozenset({port}),
+        "resolve": names({"allowed.test": ["127.0.0.1"], "inside.test": ["127.0.0.1"]}),
+        "address_ok": lambda _address: True,
+        "connect_timeout": 2.0,
+    }
+    values.update(changes)
+    return EgressPolicy(**values)  # type: ignore[arg-type]

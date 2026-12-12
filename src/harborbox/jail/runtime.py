@@ -7,6 +7,10 @@ A sandbox here is a folder on the host:
   template's shared image and mounted at `root/` as the sandbox's `/`
   (`harborbox.jail.overlay`). Installs last as long as the sandbox does.
 - `workspace/` and `tmp/`: what its commands see as `/workspace` and `/tmp`.
+- `netns`: its network namespace, kept here by a bind mount. It has only
+  loopback, and on it the egress proxy, so the allow list is the only way out
+  (`harborbox.jail.netns`, `harborbox.jail.egress`). Without root, jails get
+  no network at all.
 - a cgroup that holds its ceilings, and a note of which unpacked image its
   system sits on. A sandbox keeps that image for life: a new template image
   needs a new sandbox, because an overlay cannot change its lower layer.
@@ -58,7 +62,9 @@ from harborbox.errors import (
 )
 from harborbox.jail.bwrap import TMP, WORKSPACE, JailSpec, bwrap_argv
 from harborbox.jail.cgroup import CgroupLimits, SandboxCgroup, launcher, prepare_root
+from harborbox.jail.egress import DEFAULT_ALLOW, EgressPolicy, parse_allow, serve_connection
 from harborbox.jail.files import JailPathError, SandboxFiles
+from harborbox.jail.netns import NamespaceNetworks, NetnsError, Networks
 from harborbox.jail.overlay import Mounter, OverlayError, OverlayMounter
 from harborbox.jail.rootfs import RegistryClient, Rootfs, RootfsCache, RootfsError, load_rootfs
 from harborbox.runtime_protocol import StartedSandbox, WarmPoolReservation
@@ -147,6 +153,8 @@ class JailRuntime:
         *,
         registry_transport: httpx.AsyncBaseTransport | None = None,
         mounter: Mounter | None = None,
+        networks: Networks | None = None,
+        egress_policy: EgressPolicy | None = None,
     ) -> None:
         self.settings = settings
         state_root = Path(settings.jail_state_root)
@@ -170,6 +178,15 @@ class JailRuntime:
         self._images = RootfsCache(state_root / "rootfs", self._registry, owner=self._owner)
         self._cgroup_root = Path(settings.jail_cgroup_root) if settings.jail_cgroup_root else None
         self._running: dict[str, set[_Running]] = {}
+        # Entering a network namespace and mounting it need root, as the
+        # system mounts do; without it jails keep bubblewrap's empty one.
+        self._egress = settings.jail_egress_enabled and self._owner is not None
+        self._networks = networks or NamespaceNetworks(
+            mount=settings.jail_mount_path, umount=settings.jail_umount_path
+        )
+        self._egress_policy = egress_policy or EgressPolicy()
+        self._egress_allow = (*DEFAULT_ALLOW, *parse_allow(settings.jail_egress_allow))
+        self._proxies: dict[str, asyncio.Server] = {}
 
     async def start(self) -> None:
         self._sandboxes_root.mkdir(parents=True, exist_ok=True)
@@ -190,6 +207,8 @@ class JailRuntime:
         for running in list(self._running.values()):
             for item in list(running):
                 await self._stop(item)
+        for sandbox_id in list(self._proxies):
+            await self._close_proxy(sandbox_id)
         await self._registry.close()
 
     def warm_pool_reservation(self) -> WarmPoolReservation:
@@ -305,6 +324,54 @@ class JailRuntime:
         except (OverlayError, OSError) as exc:
             raise SandboxUnavailableError(str(exc)) from exc
 
+    # -- network ---------------------------------------------------------------
+
+    def _netns(self, sandbox: Sandbox) -> Path:
+        return self._folder(sandbox) / "netns"
+
+    def _allow(self, sandbox: Sandbox) -> tuple[str, ...]:
+        extra = parse_allow((sandbox.metadata_ or {}).get("egressAllow", ""))
+        return tuple(dict.fromkeys((*self._egress_allow, *extra)))
+
+    async def _open_proxy(self, sandbox: Sandbox) -> None:
+        """Serve the sandbox's egress proxy, making its namespace if needed."""
+        if not self._egress or sandbox.id in self._proxies:
+            return
+        try:
+            listener = await asyncio.to_thread(
+                self._networks.listen, self._netns(sandbox), self.settings.jail_egress_port
+            )
+        except (NetnsError, OSError) as exc:
+            message = f"cannot set up the sandbox's network: {exc}"
+            raise SandboxUnavailableError(message) from exc
+        if sandbox.id in self._proxies:  # another caller won the race
+            listener.close()
+            return
+        handler = functools.partial(
+            serve_connection, allow=self._allow(sandbox), policy=self._egress_policy
+        )
+        self._proxies[sandbox.id] = await asyncio.start_server(handler, sock=listener)
+
+    async def _close_proxy(self, sandbox_id: str) -> None:
+        server = self._proxies.pop(sandbox_id, None)
+        if server is None:
+            return
+        server.close()
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(5):
+                await server.wait_closed()
+
+    async def _remove_network(self, sandbox: Sandbox) -> None:
+        await self._close_proxy(sandbox.id)
+        if not self._egress:
+            return
+        try:
+            await asyncio.to_thread(self._networks.remove, self._netns(sandbox))
+        except (NetnsError, OSError) as exc:
+            raise SandboxUnavailableError(str(exc)) from exc
+
+    # -- lifecycle -------------------------------------------------------------
+
     async def start_sandbox(self, sandbox: Sandbox) -> StartedSandbox:
         folder = self._folder(sandbox)
         for name in ("workspace", "tmp"):
@@ -312,6 +379,7 @@ class JailRuntime:
             self._give(folder / name)
         rootfs = await self._image(sandbox)
         await self._mount_system(sandbox, rootfs)
+        await self._open_proxy(sandbox)
         cgroup = self._cgroup(sandbox)
         if cgroup is not None:
             await asyncio.to_thread(
@@ -334,6 +402,7 @@ class JailRuntime:
         if self._read_state(sandbox) is None:
             return
         if not memory:
+            await self._close_proxy(sandbox.id)
             await self._unmount_system(sandbox)
         self._write_state(sandbox, state="paused" if memory else "stopped")
 
@@ -341,6 +410,7 @@ class JailRuntime:
         if self._read_state(sandbox) is None:
             return await self.start_sandbox(sandbox)
         await self._mount_system(sandbox, await self._image(sandbox))
+        await self._open_proxy(sandbox)
         self._write_state(sandbox, state="running")
         return self._started(sandbox)
 
@@ -350,7 +420,8 @@ class JailRuntime:
         cgroup = self._cgroup(sandbox)
         if cgroup is not None:
             await asyncio.to_thread(cgroup.destroy)
-        # Never delete through a mounted system: unmounted, or nothing.
+        # Never delete through a mount: unmounted, or nothing.
+        await self._remove_network(sandbox)
         await self._unmount_system(sandbox)
         folder = self._folder(sandbox)
         if folder.exists():
@@ -411,7 +482,7 @@ class JailRuntime:
         cwd: str | None,
     ) -> JailSpec:
         folder = self._folder(sandbox)
-        environment = {"HOME": WORKSPACE, **rootfs.env, **env}
+        environment = {"HOME": WORKSPACE, **self._proxy_env(), **rootfs.env, **env}
         directory = cwd or rootfs.workdir or WORKSPACE
         if not directory.startswith("/"):
             directory = f"{WORKSPACE}/{directory}"
@@ -430,7 +501,16 @@ class JailRuntime:
             argv=argv,
             env=environment,
             cwd=directory,
+            share_network=self._egress,
         )
+
+    def _proxy_env(self) -> dict[str, str]:
+        if not self._egress:
+            return {}
+        proxy = f"http://127.0.0.1:{self.settings.jail_egress_port}"
+        names = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+        local = "localhost,127.0.0.1,::1"
+        return {**dict.fromkeys(names, proxy), "NO_PROXY": local, "no_proxy": local}
 
     async def _run(  # noqa: PLR0913 - the request's own fields
         self,
@@ -446,6 +526,7 @@ class JailRuntime:
         await self.wait_until_ready(sandbox)
         rootfs = await self._image(sandbox)
         root = await self._mount_system(sandbox, rootfs)
+        await self._open_proxy(sandbox)
         spec = self._spec(sandbox, rootfs=rootfs, root=root, argv=argv, env=env, cwd=cwd)
         command = bwrap_argv(self.settings.jail_bwrap_path, spec)
         if self._owner is not None:
@@ -455,6 +536,15 @@ class JailRuntime:
                 f"--reuid={uid}",
                 f"--regid={gid}",
                 "--clear-groups",
+                "--",
+                *command,
+            ]
+        if self._egress:
+            # Joined as root, before giving it up: the sandbox's namespace,
+            # which bubblewrap then keeps (`--share-net`).
+            command = [
+                self.settings.jail_nsenter_path,
+                f"--net={self._netns(sandbox)}",
                 "--",
                 *command,
             ]

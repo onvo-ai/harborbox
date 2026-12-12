@@ -27,9 +27,11 @@ every command in its own bubblewrap jail against the sandbox's own system: an
 overlay of the shared template image and the sandbox's changes, so
 `apt-get install` and other installs last for the sandbox's life. No
 container held open, no snapshot on pause, and an idle sandbox costs disk
-only. The API is unchanged. It is new and not yet deployed; see
+only. A jail's only way out is an HTTP proxy that lets through an allow list
+(the package mirrors, plus hosts per deployment or per sandbox) to public
+addresses. The API is unchanged. It is new and not yet deployed; see
 [docs/jail-runtime.md](docs/jail-runtime.md) for how it works, what it needs
-from the host and what it does not do yet (network egress among them).
+from the host and what it does not do yet.
 
 ## What is included
 

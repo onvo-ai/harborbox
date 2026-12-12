@@ -209,6 +209,17 @@ class Settings(BaseSettings):
     jail_setpriv_path: str = "setpriv"
     jail_mount_path: str = "mount"
     jail_umount_path: str = "umount"
+    jail_nsenter_path: str = "nsenter"
+    # A jail's only way out is Harborbox's egress proxy, which lets through
+    # the package mirrors (`harborbox.jail.egress.DEFAULT_ALLOW`), the hosts
+    # here (comma-separated; `*.example.com` covers names under it) and the
+    # sandbox's own `egressAllow` metadata, on ports 80 and 443, to public
+    # addresses only. Needs root; off, or without root, jails have no network.
+    jail_egress_enabled: bool = True
+    jail_egress_allow: str = ""
+    # Where the proxy listens inside each sandbox (127.0.0.1); every sandbox
+    # has its own loopback, so one port serves them all.
+    jail_egress_port: int = Field(default=3128, ge=1, le=65535)
     # A cgroup v2 folder delegated to this process, holding no processes of
     # its own. Each sandbox gets its memory, CPU and process ceilings below it.
     # Unset means no ceilings, which only `jail_allow_unlimited` permits.
