@@ -20,6 +20,15 @@ an animated admission sweep, and a capacity calculator -- is published at
 <https://onvo-ai.github.io/harborbox/>. It is generated from `site/index.html`
 in this repository.
 
+## Jail runtime (Toolspoke agent runner)
+
+`HARBORBOX_RUNTIME_BACKEND=jail` swaps OpenSandbox for a runtime that runs
+every command in its own bubblewrap jail against a per-sandbox folder: no
+container held open, no snapshot on pause, and an idle sandbox costs disk
+only. The API is unchanged. It is new and not yet deployed; see
+[docs/jail-runtime.md](docs/jail-runtime.md) for how it works, what it needs
+from the host and what it does not do yet (network egress among them).
+
 ## What is included
 
 - Durable PostgreSQL execution queue

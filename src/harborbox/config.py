@@ -189,6 +189,26 @@ class Settings(BaseSettings):
     # so existing deployments' env vars still parse; it is not a control.
     sandbox_egress_network: str | None = None
     sandbox_runtime: str | None = None
+    # Which `SandboxRuntime` runs sandboxes. `opensandbox` is the container
+    # runtime every existing deployment uses. `jail` runs each command in its
+    # own bubblewrap jail on this host, against a per-sandbox folder; see
+    # `harborbox.jail` and docs/jail-runtime.md.
+    runtime_backend: Literal["opensandbox", "jail"] = "opensandbox"
+    # Where the jail runtime keeps unpacked template images (`rootfs/`) and
+    # each sandbox's folders (`sandboxes/`). Must not be on a filesystem a
+    # sandbox can see.
+    jail_state_root: str = "/var/lib/harborbox/jail"
+    jail_bwrap_path: str = "bwrap"
+    # A cgroup v2 folder delegated to this process, holding no processes of
+    # its own. Each sandbox gets its memory, CPU and process ceilings below it.
+    # Unset means no ceilings, which only `jail_allow_unlimited` permits.
+    jail_cgroup_root: str | None = None
+    jail_allow_unlimited: bool = False
+    # How this process dials the template registry. The repository path after
+    # the host is the same one the builder pushes; only the address differs,
+    # as it does between the push and pull endpoints. Defaults to the pull
+    # endpoint.
+    jail_registry_endpoint: str | None = None
 
     total_memory_mb: int | None = Field(default=None, ge=512)
     host_memory_reserve_percent: int = Field(default=25, ge=5, le=90)
@@ -477,6 +497,15 @@ class Settings(BaseSettings):
             self._unqualified_image(template, conformance_version),
         )
 
+    def jail_image_for_template(
+        self, template: str | None, conformance_version: str | None = None
+    ) -> str:
+        """Return the reference the jail runtime pulls a template's image from."""
+        return self._qualify(
+            self.jail_registry_endpoint or self.registry_pull_endpoint,
+            self._unqualified_image(template, conformance_version),
+        )
+
     @property
     def effective_from_allowlist(self) -> frozenset[str]:
         """The configured prefixes, plus every image this deployment ships.
@@ -635,6 +664,33 @@ class Settings(BaseSettings):
                 f"start's own budget and the outer one is only the caller's wait; "
                 f"crossed, a slow start dies before the caller is told it is still "
                 f"starting, and the retryable branch never fires."
+            )
+            raise ValueError(message)
+        return self
+
+    @model_validator(mode="after")
+    def refuse_a_jail_runtime_it_cannot_run(self) -> "Settings":
+        """Refuse a jail runtime with no limits or no image source, at startup.
+
+        With no cgroup root every sandbox can take the host's whole memory,
+        which is fine on a laptop and an outage on a server, so it has to be
+        asked for by name. With no registry there is nowhere to pull a
+        template's image from, and the first sandbox would fail instead.
+        """
+        if self.runtime_backend != "jail":
+            return self
+        if not self.jail_cgroup_root and not self.jail_allow_unlimited:
+            message = (
+                "HARBORBOX_RUNTIME_BACKEND=jail needs HARBORBOX_JAIL_CGROUP_ROOT for "
+                "per-sandbox memory, CPU and process ceilings; set "
+                "HARBORBOX_JAIL_ALLOW_UNLIMITED=true to run without them"
+            )
+            raise ValueError(message)
+        if not (self.jail_registry_endpoint or self.registry_pull_endpoint):
+            message = (
+                "HARBORBOX_RUNTIME_BACKEND=jail pulls template images from a "
+                "registry; set HARBORBOX_JAIL_REGISTRY_ENDPOINT or "
+                "HARBORBOX_REGISTRY_PULL_ENDPOINT"
             )
             raise ValueError(message)
         return self
