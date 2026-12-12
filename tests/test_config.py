@@ -194,3 +194,53 @@ def test_the_dead_completed_jobs_setting_is_gone() -> None:
     """
     assert "keep_completed_jobs_seconds" not in Settings.model_fields
     assert "reaper_killed_retention_days" in Settings.model_fields
+
+
+class TestJailRuntimeSettings:
+    """The jail runtime refuses, at startup, to run with no ceilings or no images."""
+
+    def test_the_container_runtime_is_still_the_default(self) -> None:
+        assert make_settings().runtime_backend == "opensandbox"
+
+    def test_no_cgroup_root_is_refused_unless_asked_for(self) -> None:
+        with pytest.raises(ValidationError, match="JAIL_CGROUP_ROOT"):
+            make_settings(runtime_backend="jail", registry_pull_endpoint="localhost:5000")
+
+        settings = make_settings(
+            runtime_backend="jail",
+            registry_pull_endpoint="localhost:5000",
+            jail_allow_unlimited=True,
+        )
+        assert settings.jail_cgroup_root is None
+
+    def test_no_registry_is_refused(self) -> None:
+        with pytest.raises(ValidationError, match="registry"):
+            make_settings(runtime_backend="jail", jail_cgroup_root="/sys/fs/cgroup/harborbox")
+
+    def test_the_jail_pulls_the_same_repository_through_its_own_address(self) -> None:
+        settings = make_settings(
+            runtime_backend="jail",
+            jail_cgroup_root="/sys/fs/cgroup/harborbox",
+            registry_push_endpoint="registry:5000",
+            registry_pull_endpoint="localhost:5000",
+            jail_registry_endpoint="harborbox-registry:5000",
+        )
+        pulled = settings.image_for_template(BASE_TEMPLATE)
+        jailed = settings.jail_image_for_template(BASE_TEMPLATE)
+
+        assert jailed.startswith("harborbox-registry:5000/")
+        assert jailed.split("/", 1)[1] == pulled.split("/", 1)[1]
+        settings.jail_registry_endpoint = None
+        assert settings.jail_image_for_template(BASE_TEMPLATE) == pulled
+
+    def test_jails_run_as_one_unprivileged_host_account(self) -> None:
+        settings = make_settings()
+        assert (settings.jail_host_uid, settings.jail_host_gid) == (100000, 100000)
+        assert (settings.jail_setpriv_path, settings.jail_mount_path) == ("setpriv", "mount")
+        assert settings.jail_umount_path == "umount"
+
+    def test_the_host_account_is_never_root(self) -> None:
+        with pytest.raises(ValidationError, match="jail_host_uid"):
+            make_settings(jail_host_uid=0)
+        with pytest.raises(ValidationError, match="jail_host_gid"):
+            make_settings(jail_host_gid=0)

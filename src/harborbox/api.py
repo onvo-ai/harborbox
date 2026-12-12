@@ -27,6 +27,7 @@ from harborbox.errors import (
     SandboxUnavailableError,
 )
 from harborbox.execution_secrets import scrub_environment, seal_environment
+from harborbox.jail.runtime import JailRuntime
 from harborbox.models import Execution, Sandbox, SandboxTemplate, utc_now
 from harborbox.notify import ExecutionNotifier
 from harborbox.opensandbox_compat import (
@@ -114,7 +115,11 @@ INLINE_WAIT_GRACE_SECONDS = 5
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     await create_schema()
-    runtime = OpenSandboxRuntime(settings)
+    runtime: SandboxRuntime
+    if settings.runtime_backend == "jail":
+        runtime = JailRuntime(settings)
+    else:
+        runtime = OpenSandboxRuntime(settings)
     await runtime.start()
     context_store = BuildContextStore(settings, root=Path(settings.template_context_root))
     template_builder = TemplateBuilder(settings, context_store)

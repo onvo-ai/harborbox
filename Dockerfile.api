@@ -54,6 +54,14 @@ RUN apt-get update \
     && apt-get autoremove -y \
     && rm -rf /var/lib/apt/lists/*
 
+# bubblewrap, for HARBORBOX_RUNTIME_BACKEND=jail (docs/jail-runtime.md). Unused
+# under the default OpenSandbox runtime. Bookworm ships 0.8.0, the first with
+# --disable-userns.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bubblewrap \
+    && bwrap --version \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY pyproject.toml README.md /app/
 COPY src/harborbox /app/src/harborbox
 
