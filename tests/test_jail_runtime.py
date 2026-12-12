@@ -18,12 +18,24 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import os
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from jail_support import FakeRegistry, Member, bwrap_works, host_backed_layer, host_usr, layer
+from jail_support import (
+    CopyMounter,
+    FakeRegistry,
+    Member,
+    bwrap_works,
+    host_backed_layer,
+    host_usr,
+    layer,
+    open_to_the_jail_account,
+    overlay_mounts_work,
+)
 
 import harborbox.jail.runtime as runtime_module
 from harborbox.config import Settings
@@ -41,7 +53,6 @@ from harborbox.schemas import FileWriteRequest, RuntimeCommandRequest, RuntimePr
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
-    from pathlib import Path
 
 needs_bwrap = pytest.mark.skipif(not bwrap_works(), reason="this host cannot run bubblewrap jails")
 
@@ -96,17 +107,36 @@ def registry_for(settings: Settings, *layers: bytes) -> FakeRegistry:
 
 
 @pytest.fixture
-async def runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[JailRuntime]:
+def real_overlay(tmp_path_factory: pytest.TempPathFactory) -> bool:
+    return overlay_mounts_work(tmp_path_factory.mktemp("overlay-check"))
+
+
+@pytest.fixture
+async def runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    real_overlay: bool,  # noqa: FBT001 - a fixture
+) -> AsyncIterator[JailRuntime]:
     monkeypatch.setattr(
         runtime_module, "JailSpec", functools.partial(JailSpec, extra_ro_binds=host_usr())
     )
     settings = jail_settings(tmp_path)
-    jail = JailRuntime(settings, registry_transport=registry_for(settings).transport())
+    if os.geteuid() == 0:
+        # As root, jails run as the unprivileged account.
+        open_to_the_jail_account(tmp_path)
+    mounter = None if real_overlay else CopyMounter()
+    jail = JailRuntime(
+        settings, registry_transport=registry_for(settings).transport(), mounter=mounter
+    )
     await jail.start()
     try:
         yield jail
     finally:
         await jail.close()
+        # Sandboxes outlive a Harborbox restart, so close leaves their
+        # systems mounted; the tests do not leave them behind.
+        for root in (tmp_path / "state" / "sandboxes").glob("*/root"):
+            jail._mounter.unmount(root)
 
 
 async def started(runtime: JailRuntime, **overrides: Any) -> Sandbox:  # noqa: ANN401
@@ -161,6 +191,79 @@ class TestLifecycle:
             for s in (first, second)
         ]
         assert state[0]["rootfs"] == state[1]["rootfs"]
+
+    async def test_the_system_is_mounted_while_in_use_and_unmounted_before_deletion(
+        self, tmp_path: Path
+    ) -> None:
+        settings = jail_settings(tmp_path)
+        mounter = CopyMounter()
+        jail = JailRuntime(
+            settings, registry_transport=registry_for(settings).transport(), mounter=mounter
+        )
+        await jail.start()
+        try:
+            sandbox = await started(jail)
+            root = tmp_path / "state" / "sandboxes" / sandbox.id / "root"
+            assert mounter.calls == [("mount", root)]
+            assert (root.parent / "system" / "upper").is_dir()
+
+            await jail.pause(sandbox, memory=True)
+            assert mounter.is_mounted(root)
+            await jail.pause(sandbox, memory=False)
+            assert not mounter.is_mounted(root)
+            await jail.resume(sandbox)
+            assert mounter.is_mounted(root)
+
+            await jail.kill(sandbox)
+            assert mounter.calls[-1] == ("unmount", root)
+            assert not root.parent.exists()
+        finally:
+            await jail.close()
+
+    async def test_a_sandbox_keeps_its_image_when_the_template_moves_on(
+        self, runtime: JailRuntime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sandbox = await started(runtime)
+        state_file = runtime._sandboxes_root / sandbox.id / "state.json"
+        pinned = json.loads(state_file.read_text())["rootfs"]
+        monkeypatch.setattr(
+            Settings, "jail_image_for_template", lambda *_: "registry.test:5000/elsewhere:v9"
+        )
+
+        await runtime.pause(sandbox, memory=False)
+        await runtime.resume(sandbox)
+
+        assert json.loads(state_file.read_text())["rootfs"] == pinned
+
+    async def test_a_sandbox_whose_image_is_gone_is_not_rebuilt_under_its_installs(
+        self, runtime: JailRuntime
+    ) -> None:
+        sandbox = await started(runtime)
+        folder = runtime._sandboxes_root / sandbox.id
+        upper = folder / "system" / "upper"
+        await runtime.pause(sandbox, memory=False)
+        (upper / "installed").write_text("x")
+        state = json.loads((folder / "state.json").read_text())
+        state["rootfs"] = str(folder / "no-such-image")
+        (folder / "state.json").write_text(json.dumps(state))
+
+        with pytest.raises(SandboxUnavailableError, match="start a new sandbox"):
+            await runtime.resume(sandbox)
+
+    async def test_a_sandbox_with_no_changes_takes_the_image_again(
+        self, runtime: JailRuntime
+    ) -> None:
+        sandbox = await started(runtime)
+        folder = runtime._sandboxes_root / sandbox.id
+        await runtime.pause(sandbox, memory=False)
+        state = json.loads((folder / "state.json").read_text())
+        good = state["rootfs"]
+        state["rootfs"] = str(folder / "no-such-image")
+        (folder / "state.json").write_text(json.dumps(state))
+
+        await runtime.resume(sandbox)
+
+        assert json.loads((folder / "state.json").read_text())["rootfs"] == good
 
     async def test_nothing_is_reserved_and_memory_is_the_hosts(self, runtime: JailRuntime) -> None:
         assert runtime.warm_pool_reservation() == WarmPoolReservation()
@@ -324,26 +427,69 @@ class TestExecution:
         )
 
         lines = result.logs.stdout
-        assert lines[:4] == ["10001", "10001", "/workspace/agent-a", "/workspace yes mine unset"]
+        # Root by name only: the jail's own user namespace, no capabilities.
+        assert lines[:4] == ["0", "0", "/workspace/agent-a", "/workspace yes mine unset"]
         assert lines[4] == "sandbox"
         # No network: loopback at most.
         assert [line.strip() for line in lines[5:]] in (["lo"], [])
 
-    async def test_the_image_is_read_only_and_the_folders_are_not(
-        self, runtime: JailRuntime
-    ) -> None:
+    async def test_the_whole_system_is_writable_and_lasts(self, runtime: JailRuntime) -> None:
         sandbox = await started(runtime)
 
         result = await runtime.execute_command(
             sandbox,
             command(
-                "touch /etc/x 2>/dev/null && echo etc; touch /usr/x 2>/dev/null && echo usr; "
-                "echo w > /workspace/w && echo t > /tmp/t && cat /workspace/w /tmp/t"
+                "echo installed > /etc/tool.conf && mkdir -p /opt/tool && echo v1 > /opt/tool/v "
+                "&& echo w > /workspace/w && echo t > /tmp/t && cat /workspace/w /tmp/t"
             ),
         )
-
         assert result.logs.stdout == ["w", "t"]
         assert (await runtime.read_file(sandbox, "/tmp/t")).content == "t\n"
+
+        # Another command, then a cold pause and a start: still there.
+        later = await runtime.execute_command(sandbox, command("cat /etc/tool.conf /opt/tool/v"))
+        assert later.logs.stdout == ["installed", "v1"]
+        await runtime.pause(sandbox, memory=False)
+        await runtime.resume(sandbox)
+        again = await runtime.execute_command(sandbox, command("cat /etc/tool.conf /opt/tool/v"))
+        assert again.logs.stdout == ["installed", "v1"]
+
+    async def test_sandboxes_do_not_see_each_others_installs(self, runtime: JailRuntime) -> None:
+        first = await started(runtime, id="sbx_one")
+        second = await started(runtime, id="sbx_two")
+
+        await runtime.execute_command(first, command("echo one > /etc/mine"))
+        result = await runtime.execute_command(
+            second, command("cat /etc/mine 2>/dev/null || echo none")
+        )
+
+        assert result.logs.stdout == ["none"]
+        # And the shared image was not written through.
+        state = json.loads((runtime._sandboxes_root / "sbx_one" / "state.json").read_text())
+        assert not (Path(state["rootfs"]) / "etc" / "mine").exists()
+
+    async def test_kill_throws_the_installs_away(self, runtime: JailRuntime) -> None:
+        sandbox = await started(runtime)
+        await runtime.execute_command(sandbox, command("echo x > /etc/gone"))
+
+        await runtime.kill(sandbox)
+        await runtime.resume(sandbox)  # starts afresh
+        result = await runtime.execute_command(
+            sandbox, command("cat /etc/gone 2>/dev/null || echo none")
+        )
+
+        assert result.logs.stdout == ["none"]
+
+    async def test_the_host_usr_bound_for_the_tests_stays_read_only(
+        self, runtime: JailRuntime
+    ) -> None:
+        sandbox = await started(runtime)
+
+        result = await runtime.execute_command(
+            sandbox, command("touch /usr/x 2>/dev/null && echo wrote || echo refused")
+        )
+
+        assert result.logs.stdout == ["refused"]
 
     async def test_files_written_by_the_api_are_seen_inside(self, runtime: JailRuntime) -> None:
         sandbox = await started(runtime)

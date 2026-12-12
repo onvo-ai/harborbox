@@ -1,11 +1,12 @@
-"""Template images, unpacked once into a read-only root every jail shares.
+"""Template images, unpacked once into a root every sandbox shares read-only.
 
 The template builder already pushes each template's image to a registry.
 This pulls it over the registry's own HTTP API (no Docker daemon involved),
 applies its layers in order into a folder named for the manifest's digest,
 and keeps the image's `Env` and `WorkingDir` beside it. Every sandbox made
-from that template then binds the same folder read-only as its `/`, so a
-hundred sandboxes cost one copy of the image on disk and nothing in memory.
+from that template then uses the same folder as the read-only lower layer of
+its own system (`harborbox.jail.overlay`), so a hundred sandboxes cost one
+copy of the image on disk plus whatever each one changed.
 
 Unpacking is the part that handles hostile input -- a caller's Dockerfile
 decides what is in the layers -- so it refuses anything that would write
@@ -55,6 +56,7 @@ OPAQUE_WHITEOUT = ".wh..wh..opq"
 MOUNT_POINTS = ("workspace", "tmp", "proc", "dev")
 COMPLETE_MARKER = ".harborbox-complete"
 IMAGE_CONFIG = ".harborbox-image.json"
+APT_SETTINGS = "99harborbox-sandbox"
 DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 
@@ -242,15 +244,31 @@ def _pick_platform(index: dict[str, Any]) -> str:
 class RootfsCache:
     """Unpacked images under `root`, one folder per manifest digest."""
 
-    def __init__(self, root: Path, registry: RegistryClient) -> None:
+    def __init__(
+        self,
+        root: Path,
+        registry: RegistryClient,
+        *,
+        owner: tuple[int, int] | None = None,
+    ) -> None:
+        """`owner` is the host uid and gid the jails run as, when Harborbox is root.
+
+        The unpacked image is handed to that account whole, so it is root
+        inside a jail and can change any file of its own system (the changes
+        land in the sandbox's overlay, never here). Who owned what inside the
+        image is flattened: a jail maps that one account and no other.
+        """
         self.root = root
         self.registry = registry
+        self.owner = owner
         self._locks: dict[str, asyncio.Lock] = {}
 
     async def ensure(self, image: str) -> Rootfs:
         ref = ImageReference.parse(image)
         digest, manifest = await self.registry.manifest(ref)
         name = digest.replace(":", "-")
+        if self.owner is not None:
+            name = f"{name}-u{self.owner[0]}"
         target = self.root / name
         lock = self._locks.setdefault(name, asyncio.Lock())
         async with lock:
@@ -282,6 +300,8 @@ class RootfsCache:
                 await asyncio.to_thread(apply_layer, blob, tree)
                 blob.unlink()
             await asyncio.to_thread(finish_tree, tree, config)
+            if self.owner is not None:
+                await asyncio.to_thread(give_tree, tree, *self.owner)
             # Atomic: a crash leaves a staging folder, never a half-made root.
             if not target.exists():
                 tree.rename(target)
@@ -312,10 +332,40 @@ def finish_tree(tree: Path, config: dict[str, Any]) -> None:
         if sep:
             env[key] = value
     env.setdefault("PATH", DEFAULT_PATH)
+    _settle_apt(tree)
     (tree / IMAGE_CONFIG).write_text(
         json.dumps({"env": env, "workdir": config.get("WorkingDir") or None})
     )
     (tree / COMPLETE_MARKER).write_text("")
+
+
+def _settle_apt(tree: Path) -> None:
+    """Let apt download as root: it drops to `_apt` first, which a jail cannot map.
+
+    The image is untrusted, so the path is checked folder by folder: a
+    symlink anywhere on it (an `/etc` pointing at the host's) means no write.
+    """
+    folder = tree
+    for part in ("etc", "apt", "apt.conf.d"):
+        folder /= part
+        if folder.is_symlink() or not folder.is_dir():
+            return
+    target = folder / APT_SETTINGS
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(target, flags, 0o644)
+    except OSError:
+        return
+    with os.fdopen(fd, "w") as handle:
+        handle.write('APT::Sandbox::User "root";\n')
+
+
+def give_tree(tree: Path, uid: int, gid: int) -> None:
+    """Hand every entry of `tree` to `uid`:`gid`, never following a symlink."""
+    os.lchown(tree, uid, gid)
+    for folder, folders, files in os.walk(tree):
+        for name in (*folders, *files):
+            os.lchown(os.path.join(folder, name), uid, gid)  # noqa: PTH118 - lchown takes a str
 
 
 def apply_layer(blob: Path, tree: Path) -> None:

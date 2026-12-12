@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import tarfile
@@ -14,6 +15,8 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+
+from harborbox.jail.rootfs import give_tree
 
 OCI_INDEX = "application/vnd.oci.image.index.v1+json"
 OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
@@ -200,3 +203,61 @@ def host_backed_layer() -> bytes:
 
 def host_usr() -> tuple[tuple[Path, str], ...]:
     return ((Path("/usr"), "/usr"),)
+
+
+class CopyMounter:
+    """Stands in for the overlay mount where the tests cannot mount (not root).
+
+    "Mounting" copies the image into the mount point the first time, so a
+    sandbox's writes outside its folders land in its own copy and last across
+    commands, as they do on an overlay.
+    """
+
+    def __init__(self) -> None:
+        self.mounted: set[Path] = set()
+        self.calls: list[tuple[str, Path]] = []
+
+    def is_mounted(self, target: Path) -> bool:
+        return target in self.mounted
+
+    def mount(self, *, lower: Path, upper: Path, work: Path, target: Path) -> None:  # noqa: ARG002
+        self.calls.append(("mount", target))
+        if not any(target.iterdir()):
+            shutil.copytree(lower, target, symlinks=True, dirs_exist_ok=True)
+            if os.geteuid() == 0:
+                # A copy belongs to whoever made it; an overlay keeps the image's owners.
+                owner = lower.stat()
+                give_tree(target, owner.st_uid, owner.st_gid)
+        self.mounted.add(target)
+
+    def unmount(self, target: Path) -> None:
+        self.calls.append(("unmount", target))
+        self.mounted.discard(target)
+
+
+def overlay_mounts_work(scratch: Path) -> bool:
+    """Whether these tests may make real overlay mounts: root, and a kernel that allows it."""
+    if os.geteuid() != 0 or shutil.which("mount") is None:
+        return False
+    parts = [scratch / name for name in ("lower", "upper", "work", "merged")]
+    for part in parts:
+        part.mkdir(parents=True, exist_ok=True)
+    lower, upper, work, merged = parts
+    options = f"lowerdir={lower},upperdir={upper},workdir={work},redirect_dir=on"
+    result = subprocess.run(  # noqa: S603 - fixed argv
+        ["mount", "-t", "overlay", "overlay", "-o", options, str(merged)],  # noqa: S607
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return False
+    subprocess.run(["umount", str(merged)], check=False)  # noqa: S603, S607
+    return True
+
+
+def open_to_the_jail_account(path: Path) -> None:
+    """Let an unprivileged account reach `path`, which pytest made under a 0700 folder."""
+    for folder in (path, *path.parents):
+        if folder == Path("/"):
+            break
+        folder.chmod(folder.stat().st_mode | 0o011)

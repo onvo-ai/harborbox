@@ -1,13 +1,18 @@
 """The bubblewrap command line for one jail.
 
 One jail is one command. It gets a fresh set of namespaces (user, mount, PID,
-IPC, UTS, cgroup and, unless egress is wired in, network), the template's
-unpacked image as a read-only `/`, the sandbox's own folders as `/workspace`
-and `/tmp`, and nothing else from the host. The process inside runs as the
-template's unprivileged user (10001, as in `sandbox/Dockerfile`), holds no
-capabilities, cannot create user namespaces of its own and dies with the
-`bwrap` that started it, so killing that one process -- or its cgroup -- ends
-everything the command started.
+IPC, UTS, cgroup and, unless egress is wired in, network), the sandbox's own
+system as a writable `/` (the template's image with the sandbox's changes on
+top, see `harborbox.jail.overlay`), the sandbox's own folders as `/workspace`
+and `/tmp`, and nothing else from the host.
+
+The process inside is root in its own user namespace, so `apt-get install`,
+`npm install -g` and `pip install` work and land in the sandbox's system. That
+root is only a name: outside the jail it is the one unprivileged host account
+that `setpriv` switched to before `bwrap` ran, and inside it holds no
+capabilities at all. It cannot create user namespaces of its own and dies with
+the `bwrap` that started it, so killing that one process -- or its cgroup --
+ends everything the command started.
 
 Kept as a pure function of a `JailSpec` so the flags can be read, reviewed and
 tested without running anything.
@@ -22,8 +27,9 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from pathlib import Path
 
-SANDBOX_UID = 10001
-SANDBOX_GID = 10001
+# Root inside the jail's own user namespace; see the module docstring.
+SANDBOX_UID = 0
+SANDBOX_GID = 0
 WORKSPACE = "/workspace"
 TMP = "/tmp"  # noqa: S108 - the path inside the jail, backed by the sandbox's own folder
 
@@ -36,7 +42,7 @@ class JailSpec:
     the host's `/usr` instead. The runtime never sets it.
     """
 
-    rootfs: Path
+    root: Path
     workspace: Path
     tmp: Path
     argv: Sequence[str]
@@ -71,14 +77,18 @@ def bwrap_argv(bwrap: str, spec: JailSpec) -> list[str]:
         "--die-with-parent",
         # No controlling terminal to push keystrokes into (TIOCSTI).
         "--new-session",
+        # Root by name only: no capability, even inside its own namespaces.
+        "--cap-drop",
+        "ALL",
         "--uid",
         str(spec.uid),
         "--gid",
         str(spec.gid),
         "--hostname",
         spec.hostname,
-        "--ro-bind",
-        str(spec.rootfs),
+        # The sandbox's own system, writable: what a command installs stays.
+        "--bind",
+        str(spec.root),
         "/",
     ]
     for source, target in spec.extra_ro_binds:

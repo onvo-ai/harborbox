@@ -23,7 +23,9 @@ in this repository.
 ## Jail runtime (Toolspoke agent runner)
 
 `HARBORBOX_RUNTIME_BACKEND=jail` swaps OpenSandbox for a runtime that runs
-every command in its own bubblewrap jail against a per-sandbox folder: no
+every command in its own bubblewrap jail against the sandbox's own system: an
+overlay of the shared template image and the sandbox's changes, so
+`apt-get install` and other installs last for the sandbox's life. No
 container held open, no snapshot on pause, and an idle sandbox costs disk
 only. The API is unchanged. It is new and not yet deployed; see
 [docs/jail-runtime.md](docs/jail-runtime.md) for how it works, what it needs

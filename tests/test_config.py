@@ -232,3 +232,15 @@ class TestJailRuntimeSettings:
         assert jailed.split("/", 1)[1] == pulled.split("/", 1)[1]
         settings.jail_registry_endpoint = None
         assert settings.jail_image_for_template(BASE_TEMPLATE) == pulled
+
+    def test_jails_run_as_one_unprivileged_host_account(self) -> None:
+        settings = make_settings()
+        assert (settings.jail_host_uid, settings.jail_host_gid) == (100000, 100000)
+        assert (settings.jail_setpriv_path, settings.jail_mount_path) == ("setpriv", "mount")
+        assert settings.jail_umount_path == "umount"
+
+    def test_the_host_account_is_never_root(self) -> None:
+        with pytest.raises(ValidationError, match="jail_host_uid"):
+            make_settings(jail_host_uid=0)
+        with pytest.raises(ValidationError, match="jail_host_gid"):
+            make_settings(jail_host_gid=0)

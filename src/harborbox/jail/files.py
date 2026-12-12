@@ -10,7 +10,11 @@ file descriptor for the sandbox's own folder: a symlink anywhere on the way
 is refused, never followed.
 
 Only `/workspace` and `/tmp` are reachable. Everything else in a jail is the
-template's read-only image, which nothing should need to read through this API.
+sandbox's own system (the template's image plus what its commands installed),
+which nothing should need to reach through this API.
+
+What this API creates is handed to the account the jails run as, so a command
+-- root inside its jail, that account outside -- can change or delete it.
 """
 
 from __future__ import annotations
@@ -45,9 +49,16 @@ class Entry:
 class SandboxFiles:
     """The sandbox-visible paths `/workspace/...` and `/tmp/...`, on the host."""
 
-    def __init__(self, roots: dict[str, Path], *, default: str) -> None:
+    def __init__(
+        self,
+        roots: dict[str, Path],
+        *,
+        default: str,
+        owner: tuple[int, int] | None = None,
+    ) -> None:
         self.roots = roots
         self.default = default
+        self.owner = owner
 
     def _split(self, path: str) -> tuple[str, Path, tuple[str, ...]]:
         pure = PurePosixPath(path)
@@ -89,6 +100,7 @@ class SandboxFiles:
                     with contextlib.suppress(FileExistsError):
                         os.mkdir(part, 0o755, dir_fd=fd)
                     child = os.open(part, _DIR_FLAGS, dir_fd=fd)
+                    self._give(child)
                 except OSError as exc:
                     _refuse_links(exc, part)
                     raise
@@ -97,6 +109,10 @@ class SandboxFiles:
             yield fd
         finally:
             os.close(fd)
+
+    def _give(self, fd: int) -> None:
+        if self.owner is not None:
+            os.fchown(fd, *self.owner)
 
     def make_folder(self, path: str) -> None:
         """Make `path` and its parents, as `mkdir -p` would, inside the root."""
@@ -128,7 +144,7 @@ class SandboxFiles:
             raise JailPathError(message)
         with self._folder(root, parts[:-1], create=True) as folder:
             try:
-                return os.open(
+                fd = os.open(
                     parts[-1],
                     os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC,
                     0o644,
@@ -137,6 +153,8 @@ class SandboxFiles:
             except OSError as exc:
                 _refuse_links(exc, path)
                 raise
+            self._give(fd)
+            return fd
 
     def write(self, path: str, content: bytes) -> None:
         fd = self.open_for_write(path)

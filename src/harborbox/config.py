@@ -191,14 +191,24 @@ class Settings(BaseSettings):
     sandbox_runtime: str | None = None
     # Which `SandboxRuntime` runs sandboxes. `opensandbox` is the container
     # runtime every existing deployment uses. `jail` runs each command in its
-    # own bubblewrap jail on this host, against a per-sandbox folder; see
-    # `harborbox.jail` and docs/jail-runtime.md.
+    # own bubblewrap jail on this host, against the sandbox's own saved
+    # system and folders; see `harborbox.jail` and docs/jail-runtime.md.
     runtime_backend: Literal["opensandbox", "jail"] = "opensandbox"
     # Where the jail runtime keeps unpacked template images (`rootfs/`) and
     # each sandbox's folders (`sandboxes/`). Must not be on a filesystem a
     # sandbox can see.
     jail_state_root: str = "/var/lib/harborbox/jail"
     jail_bwrap_path: str = "bwrap"
+    # The jail runtime runs as root, to mount each sandbox's system, and
+    # switches to this one unprivileged host account (with `setpriv`) for
+    # every command. Inside its jail that account is root with no
+    # capabilities; outside it owns nothing but the sandboxes' files. Pick an
+    # id no person or service on the host uses.
+    jail_host_uid: int = Field(default=100000, ge=1)
+    jail_host_gid: int = Field(default=100000, ge=1)
+    jail_setpriv_path: str = "setpriv"
+    jail_mount_path: str = "mount"
+    jail_umount_path: str = "umount"
     # A cgroup v2 folder delegated to this process, holding no processes of
     # its own. Each sandbox gets its memory, CPU and process ceilings below it.
     # Unset means no ceilings, which only `jail_allow_unlimited` permits.

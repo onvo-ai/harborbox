@@ -1,21 +1,32 @@
 """`SandboxRuntime` backed by bubblewrap jails instead of containers.
 
-A sandbox here is a folder on the host: `workspace/` and `tmp/` that the
-sandbox's commands see as `/workspace` and `/tmp`, a cgroup that holds its
-ceilings, and a note of which unpacked image is its `/`. Nothing runs between
-commands. A command is one jail, started for it and gone when it ends.
+A sandbox here is a folder on the host:
+
+- `system/upper`: everything the sandbox changed outside its two folders --
+  `apt-get install`, global npm and pip installs, `/etc` -- laid over the
+  template's shared image and mounted at `root/` as the sandbox's `/`
+  (`harborbox.jail.overlay`). Installs last as long as the sandbox does.
+- `workspace/` and `tmp/`: what its commands see as `/workspace` and `/tmp`.
+- a cgroup that holds its ceilings, and a note of which unpacked image its
+  system sits on. A sandbox keeps that image for life: a new template image
+  needs a new sandbox, because an overlay cannot change its lower layer.
+
+Nothing runs between commands. A command is one jail, started for it and gone
+when it ends. Harborbox runs as root to mount the systems; each jail runs as
+one unprivileged host account (`jail_host_uid`), root in name only inside.
 
 How the scheduler's lifecycle maps onto that:
 
 - start: unpack the template's image if this host has not already, make the
-  folders and the cgroup. Milliseconds once the image is local.
-- pause (either kind) and resume: there is no memory to free or snapshot,
-  and the folders are already on disk, so these only record the state the
-  scheduler asked for.
-- kill: stop anything still running and delete the folders. As with an
-  OpenSandbox snapshot, a killed sandbox's files are gone; a caller that
-  moves to a new sandbox copies them across, as Toolspoke already does when a
-  project changes template.
+  folders and the cgroup, mount the system. Milliseconds once the image is
+  local.
+- pause with memory, and resume: nothing to free or snapshot, so these only
+  record the state the scheduler asked for. A cold pause also unmounts the
+  system; the next command or resume mounts it again, unchanged.
+- kill: stop anything still running, unmount, and delete the folders. As with
+  an OpenSandbox snapshot, a killed sandbox's files and installs are gone; a
+  caller that moves to a new sandbox copies `/workspace` across, as Toolspoke
+  already does when a project changes template.
 
 The execution contract is the API's, unchanged: `logs.stdout` and
 `logs.stderr` are lists of lines in the shape execd sent before 1.1 (see
@@ -27,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -47,6 +59,7 @@ from harborbox.errors import (
 from harborbox.jail.bwrap import TMP, WORKSPACE, JailSpec, bwrap_argv
 from harborbox.jail.cgroup import CgroupLimits, SandboxCgroup, launcher, prepare_root
 from harborbox.jail.files import JailPathError, SandboxFiles
+from harborbox.jail.overlay import Mounter, OverlayError, OverlayMounter
 from harborbox.jail.rootfs import RegistryClient, Rootfs, RootfsCache, RootfsError, load_rootfs
 from harborbox.runtime_protocol import StartedSandbox, WarmPoolReservation
 from harborbox.schemas import (
@@ -133,9 +146,19 @@ class JailRuntime:
         settings: Settings,
         *,
         registry_transport: httpx.AsyncBaseTransport | None = None,
+        mounter: Mounter | None = None,
     ) -> None:
         self.settings = settings
         state_root = Path(settings.jail_state_root)
+        # Only root can hand files to another account or switch to it. Run
+        # as anyone else (a developer's laptop) and the jails run as that
+        # user instead, which is also what the tests without root do.
+        self._owner = (
+            (settings.jail_host_uid, settings.jail_host_gid) if os.geteuid() == 0 else None
+        )
+        self._mounter = mounter or OverlayMounter(
+            mount=settings.jail_mount_path, umount=settings.jail_umount_path
+        )
         self._sandboxes_root = state_root / "sandboxes"
         self._registry = RegistryClient(
             insecure=settings.registry_insecure,
@@ -144,12 +167,17 @@ class JailRuntime:
             timeout_seconds=settings.registry_timeout_seconds,
             transport=registry_transport,
         )
-        self._images = RootfsCache(state_root / "rootfs", self._registry)
+        self._images = RootfsCache(state_root / "rootfs", self._registry, owner=self._owner)
         self._cgroup_root = Path(settings.jail_cgroup_root) if settings.jail_cgroup_root else None
         self._running: dict[str, set[_Running]] = {}
 
     async def start(self) -> None:
         self._sandboxes_root.mkdir(parents=True, exist_ok=True)
+        if self._owner is None:
+            logger.warning(
+                "jail runtime is not running as root: it cannot mount sandbox "
+                "systems or switch jails to HARBORBOX_JAIL_HOST_UID"
+            )
         if self._cgroup_root is not None:
             await asyncio.to_thread(prepare_root, self._cgroup_root)
         else:
@@ -218,8 +246,17 @@ class JailRuntime:
             raise SandboxUnavailableError(message) from exc
         state = self._read_state(sandbox) or {}
         cached = state.get("rootfs")
-        if state.get("image") == image and cached and Path(cached).is_dir():
-            return load_rootfs(Path(cached))
+        if cached:
+            # Pinned: the sandbox's installs sit on this image, and an
+            # overlay's lower layer cannot change under it.
+            if Path(cached).is_dir():
+                return load_rootfs(Path(cached))
+            if self._has_changes(sandbox):
+                message = (
+                    "the image this sandbox's system was built on is gone from "
+                    "this host; start a new sandbox"
+                )
+                raise SandboxUnavailableError(message)
         try:
             rootfs = await self._images.ensure(image)
         except (RootfsError, OSError) as exc:
@@ -231,11 +268,50 @@ class JailRuntime:
         self._write_state(sandbox, image=image, rootfs=str(rootfs.path))
         return rootfs
 
+    def _system(self, sandbox: Sandbox) -> tuple[Path, Path, Path]:
+        """Return the sandbox's upper layer, overlay work folder and mount point."""
+        folder = self._folder(sandbox)
+        return folder / "system" / "upper", folder / "system" / "work", folder / "root"
+
+    def _has_changes(self, sandbox: Sandbox) -> bool:
+        upper, _, _ = self._system(sandbox)
+        return upper.is_dir() and any(upper.iterdir())
+
+    def _give(self, path: Path) -> None:
+        if self._owner is not None:
+            os.chown(path, *self._owner, follow_symlinks=False)
+
+    async def _mount_system(self, sandbox: Sandbox, rootfs: Rootfs) -> Path:
+        upper, work, root = self._system(sandbox)
+        if not self._mounter.is_mounted(root):
+            for path in (upper, work, root):
+                path.mkdir(parents=True, exist_ok=True)
+            # The upper folder's owner and mode are those of the mounted `/`.
+            self._give(upper)
+            try:
+                await asyncio.to_thread(
+                    functools.partial(
+                        self._mounter.mount, lower=rootfs.path, upper=upper, work=work, target=root
+                    )
+                )
+            except (OverlayError, OSError) as exc:
+                raise SandboxUnavailableError(str(exc)) from exc
+        return root
+
+    async def _unmount_system(self, sandbox: Sandbox) -> None:
+        _, _, root = self._system(sandbox)
+        try:
+            await asyncio.to_thread(self._mounter.unmount, root)
+        except (OverlayError, OSError) as exc:
+            raise SandboxUnavailableError(str(exc)) from exc
+
     async def start_sandbox(self, sandbox: Sandbox) -> StartedSandbox:
         folder = self._folder(sandbox)
         for name in ("workspace", "tmp"):
             (folder / name).mkdir(parents=True, exist_ok=True)
-        await self._image(sandbox)
+            self._give(folder / name)
+        rootfs = await self._image(sandbox)
+        await self._mount_system(sandbox, rootfs)
         cgroup = self._cgroup(sandbox)
         if cgroup is not None:
             await asyncio.to_thread(
@@ -257,11 +333,14 @@ class JailRuntime:
     async def pause(self, sandbox: Sandbox, *, memory: bool) -> None:
         if self._read_state(sandbox) is None:
             return
+        if not memory:
+            await self._unmount_system(sandbox)
         self._write_state(sandbox, state="paused" if memory else "stopped")
 
     async def resume(self, sandbox: Sandbox) -> StartedSandbox:
         if self._read_state(sandbox) is None:
             return await self.start_sandbox(sandbox)
+        await self._mount_system(sandbox, await self._image(sandbox))
         self._write_state(sandbox, state="running")
         return self._started(sandbox)
 
@@ -271,6 +350,8 @@ class JailRuntime:
         cgroup = self._cgroup(sandbox)
         if cgroup is not None:
             await asyncio.to_thread(cgroup.destroy)
+        # Never delete through a mounted system: unmounted, or nothing.
+        await self._unmount_system(sandbox)
         folder = self._folder(sandbox)
         if folder.exists():
             # Renamed first, so a half-finished delete never looks like a
@@ -313,12 +394,18 @@ class JailRuntime:
 
     def _files(self, sandbox: Sandbox, default: str = WORKSPACE) -> SandboxFiles:
         folder = self._folder(sandbox)
-        return SandboxFiles({WORKSPACE: folder / "workspace", TMP: folder / "tmp"}, default=default)
+        return SandboxFiles(
+            {WORKSPACE: folder / "workspace", TMP: folder / "tmp"},
+            default=default,
+            owner=self._owner,
+        )
 
-    def _spec(
+    def _spec(  # noqa: PLR0913 - the jail's parts
         self,
         sandbox: Sandbox,
+        *,
         rootfs: Rootfs,
+        root: Path,
         argv: Sequence[str],
         env: dict[str, str],
         cwd: str | None,
@@ -328,7 +415,7 @@ class JailRuntime:
         directory = cwd or rootfs.workdir or WORKSPACE
         if not directory.startswith("/"):
             directory = f"{WORKSPACE}/{directory}"
-        if any(directory == root or directory.startswith(f"{root}/") for root in (WORKSPACE, TMP)):
+        if any(directory == top or directory.startswith(f"{top}/") for top in (WORKSPACE, TMP)):
             # execd made a missing working folder; so does this, but only
             # inside the sandbox's own folders.
             try:
@@ -337,7 +424,7 @@ class JailRuntime:
                 message = f"cannot use {directory} as the working folder: {exc}"
                 raise SandboxUnavailableError(message) from exc
         return JailSpec(
-            rootfs=rootfs.path,
+            root=root,
             workspace=folder / "workspace",
             tmp=folder / "tmp",
             argv=argv,
@@ -358,8 +445,19 @@ class JailRuntime:
     ) -> RuntimeExecutionResult:
         await self.wait_until_ready(sandbox)
         rootfs = await self._image(sandbox)
-        spec = self._spec(sandbox, rootfs, argv, env, cwd)
+        root = await self._mount_system(sandbox, rootfs)
+        spec = self._spec(sandbox, rootfs=rootfs, root=root, argv=argv, env=env, cwd=cwd)
         command = bwrap_argv(self.settings.jail_bwrap_path, spec)
+        if self._owner is not None:
+            uid, gid = self._owner
+            command = [
+                self.settings.jail_setpriv_path,
+                f"--reuid={uid}",
+                f"--regid={gid}",
+                "--clear-groups",
+                "--",
+                *command,
+            ]
         cgroup = self._cgroup(sandbox)
         command_cgroup: Path | None = None
         oom_before = 0

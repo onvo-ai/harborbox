@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
 import httpx
 import pytest
@@ -29,7 +31,9 @@ from harborbox.jail.cgroup import (
     prepare_root,
 )
 from harborbox.jail.files import JailPathError, SandboxFiles
+from harborbox.jail.overlay import OverlayError, OverlayMounter, overlay_options
 from harborbox.jail.rootfs import (
+    APT_SETTINGS,
     COMPLETE_MARKER,
     ImageReference,
     RegistryClient,
@@ -37,8 +41,12 @@ from harborbox.jail.rootfs import (
     RootfsError,
     apply_layer,
     finish_tree,
+    give_tree,
 )
 from harborbox.jail.runtime import execd_lines
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 class TestExecdLines:
@@ -63,7 +71,7 @@ class TestExecdLines:
 class TestBwrapArgv:
     def spec(self, **overrides: object) -> JailSpec:
         values: dict[str, object] = {
-            "rootfs": Path("/state/rootfs/sha256-abc"),
+            "root": Path("/state/sandboxes/sbx/root"),
             "workspace": Path("/state/sandboxes/sbx/workspace"),
             "tmp": Path("/state/sandboxes/sbx/tmp"),
             "argv": ["node", "-e", "1"],
@@ -85,16 +93,18 @@ class TestBwrapArgv:
         ):
             assert flag in argv
         assert "--share-net" not in argv
-        assert argv[argv.index("--uid") + 1] == "10001"
-        assert argv[argv.index("--gid") + 1] == "10001"
+        # Root by name inside its own user namespace, with no capabilities.
+        assert argv[argv.index("--cap-drop") + 1] == "ALL"
+        assert argv[argv.index("--uid") + 1] == "0"
+        assert argv[argv.index("--gid") + 1] == "0"
 
-    def test_the_image_is_read_only_and_only_the_sandbox_folders_are_writable(self) -> None:
+    def test_the_sandbox_system_is_the_root_and_its_folders_sit_on_it(self) -> None:
         argv = bwrap_argv("bwrap", self.spec())
 
-        root = argv.index("--ro-bind")
-        assert argv[root + 1 : root + 3] == ["/state/rootfs/sha256-abc", "/"]
+        assert "--ro-bind" not in argv
         writable = [argv[i + 1 : i + 3] for i, arg in enumerate(argv) if arg == "--bind"]
         assert writable == [
+            ["/state/sandboxes/sbx/root", "/"],
             ["/state/sandboxes/sbx/workspace", "/workspace"],
             ["/state/sandboxes/sbx/tmp", "/tmp"],
         ]
@@ -112,8 +122,8 @@ class TestBwrapArgv:
     def test_extra_binds_follow_the_root(self) -> None:
         argv = bwrap_argv("bwrap", self.spec(extra_ro_binds=((Path("/usr"), "/usr"),)))
 
-        binds = [i for i, arg in enumerate(argv) if arg == "--ro-bind"]
-        assert argv[binds[1] + 1 : binds[1] + 3] == ["/usr", "/usr"]
+        binds = [i for i, arg in enumerate(argv) if arg in {"--bind", "--ro-bind"}]
+        assert argv[binds[1] : binds[1] + 3] == ["--ro-bind", "/usr", "/usr"]
 
     def test_a_command_is_required(self) -> None:
         with pytest.raises(ValueError, match="command"):
@@ -469,7 +479,12 @@ class TestRootfsCache:
 
     async def test_a_plain_manifest_and_a_bearer_token(self, tmp_path: Path) -> None:
         registry = FakeRegistry(
-            "base", "v1", [layer(Member("a", b"a"))], use_index=False, token="t0k", config={}  # noqa: S106 - a fake registry's
+            "base",
+            "v1",
+            [layer(Member("a", b"a"))],
+            use_index=False,
+            token="t0k",  # noqa: S106 - a fake registry's
+            config={},
         )
         cache = RootfsCache(tmp_path, registry_client(registry, insecure=False))
 
@@ -572,3 +587,184 @@ def _arch() -> str:
 def test_paths_are_posix() -> None:
     # The whiteout logic works on the archive's own names, which are POSIX.
     assert PurePosixPath("a/.wh.b").name == ".wh.b"
+
+
+class TestOverlay:
+    def test_options_name_the_three_layers_and_allow_folder_renames(self) -> None:
+        options = overlay_options(
+            lower=Path("/state/rootfs/sha256-abc"),
+            upper=Path("/state/sandboxes/sbx/system/upper"),
+            work=Path("/state/sandboxes/sbx/system/work"),
+        )
+
+        assert options == (
+            "lowerdir=/state/rootfs/sha256-abc,"
+            "upperdir=/state/sandboxes/sbx/system/upper,"
+            "workdir=/state/sandboxes/sbx/system/work,"
+            "redirect_dir=on"
+        )
+
+    @pytest.mark.parametrize(
+        "lower", ["relative/path", "/state/a,upperdir=/etc", "/state/a:b", "/state/a\\b", "/s=x"]
+    )
+    def test_paths_the_option_parser_would_misread_are_refused(self, lower: str) -> None:
+        with pytest.raises(OverlayError, match="overlay mount"):
+            overlay_options(lower=Path(lower), upper=Path("/u"), work=Path("/w"))
+
+    def mounter(
+        self, answers: list[int], mounted: set[Path]
+    ) -> tuple[OverlayMounter, list[list[str]]]:
+        calls: list[list[str]] = []
+
+        def run(argv: Sequence[str]) -> subprocess.CompletedProcess[bytes]:
+            calls.append(list(argv))
+            code = answers.pop(0)
+            if code == 0 and argv[0] == "mount":
+                mounted.add(Path(argv[-1]))
+            elif code == 0:
+                mounted.discard(Path(argv[-1]))
+            return subprocess.CompletedProcess(argv, code, b"", b"busy" if code else b"")
+
+        mounter = OverlayMounter(run=run)
+        mounter.is_mounted = lambda target: target in mounted  # type: ignore[method-assign]
+        return mounter, calls
+
+    def test_mount_runs_mount_once(self, tmp_path: Path) -> None:
+        mounted: set[Path] = set()
+        mounter, calls = self.mounter([0], mounted)
+        target = tmp_path / "root"
+
+        mounter.mount(
+            lower=tmp_path / "l", upper=tmp_path / "u", work=tmp_path / "w", target=target
+        )
+        mounter.mount(
+            lower=tmp_path / "l", upper=tmp_path / "u", work=tmp_path / "w", target=target
+        )
+
+        assert len(calls) == 1
+        assert calls[0][:5] == ["mount", "-t", "overlay", "overlay", "-o"]
+        assert calls[0][-1] == str(target)
+        assert target in mounted
+
+    def test_a_failed_mount_says_why(self, tmp_path: Path) -> None:
+        mounter, _ = self.mounter([32], set())
+
+        with pytest.raises(OverlayError, match="busy"):
+            mounter.mount(
+                lower=tmp_path / "l", upper=tmp_path / "u", work=tmp_path / "w", target=tmp_path
+            )
+
+    def test_unmount_falls_back_to_lazy_and_skips_what_is_not_mounted(self, tmp_path: Path) -> None:
+        target = tmp_path / "root"
+        mounter, calls = self.mounter([32, 0], {target})
+
+        mounter.unmount(target)
+        mounter.unmount(target)
+
+        assert calls == [["umount", str(target)], ["umount", "--lazy", str(target)]]
+
+    def test_an_unmount_that_fails_twice_is_an_error(self, tmp_path: Path) -> None:
+        target = tmp_path / "root"
+        mounter, _ = self.mounter([32, 32], {target})
+
+        with pytest.raises(OverlayError, match="could not unmount"):
+            mounter.unmount(target)
+
+    def test_the_real_mounter_reads_the_mount_table(self, tmp_path: Path) -> None:
+        mounter = OverlayMounter()
+
+        assert not mounter.is_mounted(tmp_path)
+        # Nothing to unmount, so nothing runs.
+        mounter.unmount(tmp_path)
+
+
+class TestOwnership:
+    def test_give_tree_hands_every_entry_over_without_following_links(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tree = tmp_path / "tree"
+        (tree / "etc").mkdir(parents=True)
+        (tree / "etc" / "passwd").write_text("root")
+        (tree / "door").symlink_to("/")
+        given: list[tuple[str, int, int]] = []
+        monkeypatch.setattr(
+            os, "lchown", lambda path, uid, gid: given.append((str(path), uid, gid))
+        )
+
+        give_tree(tree, 100000, 100001)
+
+        assert sorted(path for path, _, _ in given) == sorted(
+            str(p) for p in (tree, tree / "etc", tree / "etc" / "passwd", tree / "door")
+        )
+        assert {(uid, gid) for _, uid, gid in given} == {(100000, 100001)}
+
+    def test_files_made_through_the_api_belong_to_the_jail_account(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name in ("workspace", "tmp"):
+            (tmp_path / name).mkdir()
+        files = SandboxFiles(
+            {"/workspace": tmp_path / "workspace", "/tmp": tmp_path / "tmp"},
+            default="/workspace",
+            owner=(100000, 100000),
+        )
+        given: list[tuple[int, int]] = []
+        monkeypatch.setattr(os, "fchown", lambda _fd, uid, gid: given.append((uid, gid)))
+
+        files.write("/workspace/a/b.txt", b"x")
+
+        # The new folder, then the file.
+        assert given == [(100000, 100000), (100000, 100000)]
+
+    def test_without_an_owner_nothing_is_handed_over(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name in ("workspace", "tmp"):
+            (tmp_path / name).mkdir()
+        files = SandboxFiles({"/workspace": tmp_path / "workspace"}, default="/workspace")
+        monkeypatch.setattr(os, "fchown", lambda *_: pytest.fail("chowned"))
+
+        files.write("/workspace/a/b.txt", b"x")
+
+
+class TestAptSettings:
+    def test_apt_downloads_as_root_inside_the_jail(self, tmp_path: Path) -> None:
+        tree = tmp_path / "tree"
+        (tree / "etc" / "apt" / "apt.conf.d").mkdir(parents=True)
+
+        finish_tree(tree, {})
+
+        settings = tree / "etc" / "apt" / "apt.conf.d" / APT_SETTINGS
+        assert settings.read_text().strip() == 'APT::Sandbox::User "root";'
+
+    def test_an_image_without_apt_is_left_alone(self, tmp_path: Path) -> None:
+        tree = tmp_path / "tree"
+        tree.mkdir()
+
+        finish_tree(tree, {})
+
+        assert not (tree / "etc" / "apt").exists()
+
+    @pytest.mark.parametrize("link", ["etc", "etc/apt", "etc/apt/apt.conf.d"])
+    def test_a_link_in_the_path_is_never_followed(self, tmp_path: Path, link: str) -> None:
+        tree = tmp_path / "tree"
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (tree / link).parent.mkdir(parents=True, exist_ok=True)
+        (tree / link).symlink_to(outside)
+
+        finish_tree(tree, {})
+
+        assert list(outside.iterdir()) == []
+
+    def test_a_planted_settings_link_is_not_written_through(self, tmp_path: Path) -> None:
+        tree = tmp_path / "tree"
+        folder = tree / "etc" / "apt" / "apt.conf.d"
+        folder.mkdir(parents=True)
+        victim = tmp_path / "victim"
+        victim.write_text("host")
+        (folder / APT_SETTINGS).symlink_to(victim)
+
+        finish_tree(tree, {})
+
+        assert victim.read_text() == "host"
